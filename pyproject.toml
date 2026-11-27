@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "membannk"
+version = "0.1.0"
+description = "One local memory shared by all your AI assistants (Claude, ChatGPT, Gemini, Grok) over MCP."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["mcp", "memory", "llm", "claude", "chatgpt", "gemini", "txtai", "knowledge-base"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "txtai[pipeline-audio,pipeline-data,workflow]>=9.0",
+    "docling>=2.0",
+    "PySide6>=6.7",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "mcp>=2.3",
+    "ngrok>=1.4",
+]
+
+[project.scripts]
+membannk = "membannk.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/BharanitharanR/membannk"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/membannk"]
