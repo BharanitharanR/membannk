@@ -2,6 +2,8 @@
 
     membannk                         start the desktop app + local MCP server
     membannk --tunnel                ... and expose it through ngrok with a secret URL
+    membannk --behind-proxy          serve under the secret path, no ngrok of its own
+                                     (when nginx/Caddy + an existing tunnel route to it)
     membannk --set-ngrok-token TOKEN save your ngrok authtoken (once)
     membannk --show-url              print the MCP URL(s) without starting anything
     membannk --new-secret            replace the secret path (old public URLs stop working)
@@ -47,6 +49,9 @@ def main(argv=None) -> None:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tunnel", action="store_true",
                    help="expose the MCP server through ngrok (for ChatGPT / Gemini / claude.ai)")
+    p.add_argument("--behind-proxy", action="store_true",
+                   help="require the secret path but don't open ngrok (a reverse proxy "
+                        "forwards /<secret>/... here unchanged)")
     p.add_argument("--port", type=int, default=int(os.environ.get("MEMBANNK_PORT", "8000")))
     p.add_argument("--domain", help="your static ngrok domain (saved for next time)")
     p.add_argument("--set-ngrok-token", metavar="TOKEN", help="save your ngrok authtoken and exit")
@@ -72,14 +77,14 @@ def main(argv=None) -> None:
     if domain:
         os.environ["MEMBANNK_NGROK_DOMAIN"] = domain
 
-    if args.tunnel or args.show_url:
+    if args.tunnel or args.show_url or args.behind_proxy:
         # Anything reachable from the internet must sit behind a secret path.
         os.environ.setdefault("MEMBANNK_PATH_TOKEN", _path_token())
 
     if args.show_url:
         base = f"/{os.environ['MEMBANNK_PATH_TOKEN']}"
         print(f"Local:  http://127.0.0.1:{args.port}/mcp  (when started without --tunnel)")
-        print(f"Local:  http://127.0.0.1:{args.port}{base}/mcp  (when started with --tunnel)")
+        print(f"Local:  http://127.0.0.1:{args.port}{base}/mcp  (with --tunnel or --behind-proxy)")
         if domain:
             print(f"Public: https://{domain.removeprefix('https://').strip('/')}{base}/mcp")
         else:

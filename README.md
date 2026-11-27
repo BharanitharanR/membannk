@@ -36,6 +36,22 @@ membannk --tunnel --domain <your-static-domain>.ngrok-free.app
 
 The window shows a **public MCP URL** like `https://<domain>/<secret>/mcp`. The secret path is generated once and saved in `~/.membannk/path_token`. Every other path returns 404, so **treat the whole URL like a password**. To rotate it, run `membannk --new-secret`. `membannk --show-url` prints the URL again.
 
+### Already have a reverse proxy and tunnel?
+
+If one ngrok domain already fronts nginx (or Caddy) for other apps, run `membannk --behind-proxy` instead. It enforces the same secret path but opens no tunnel of its own. In nginx, pass `/<secret>/` to MemBannk unchanged:
+
+```nginx
+location ~ "^/[A-Za-z0-9_-]{32}/" {
+    proxy_pass http://127.0.0.1:8000;   # no trailing slash: MemBannk checks and strips the secret
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;                # needed for MCP streaming
+    proxy_read_timeout 3600s;
+}
+```
+
+MemBannk returns 404 for any path without the right secret, so `membannk --new-secret` never needs an nginx change.
+
 ## Connect your assistants
 
 | Assistant | How |

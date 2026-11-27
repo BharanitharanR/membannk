@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "membannk"
-version = "0.1.0"
+version = "0.1.1"
 description = "One local memory shared by all your AI assistants (Claude, ChatGPT, Gemini, Grok) over MCP."
 readme = "README.md"
 license = "MIT"
