@@ -12,7 +12,7 @@ Assistants reach it over the [Model Context Protocol (MCP)](https://modelcontext
 ## Install
 
 ```bash
-pip install git+https://github.com/BharanitharanR/membannk
+pip install membannk
 ```
 
 Python 3.10+ is required, and a virtual environment is recommended. The first launch downloads about 500 MB of models (MiniLM embeddings, Docling, Whisper base).
