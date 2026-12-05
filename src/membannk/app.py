@@ -23,8 +23,10 @@ import datetime    # Timestamps for saved conversation checkpoints
 import json        # Stores list fields (decisions, questions) inside SQLite
 import os          # Helps work with macOS file paths, folders, and environment
 import re          # Normalises topic names into stable keys
+import shutil      # Unpacks .zip/.tar archives during ingestion
 import sqlite3     # Small structured store for cross-assistant conversation checkpoints
 import sys         # Provides system-level arguments and exit controls for the app
+import tempfile    # Scratch folder for archives unpacked during ingestion
 import threading   # Allows running the web server & heavy tasks without freezing the UI
 
 import uvicorn                        # The web server engine that runs FastAPI
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
     QLabel,         # Simple text label for showing status messages at the top
 )
 
+import filetype  # Checks a file's real type from its contents, not just its extension
 
 # ------------------------------------------------------------------------------
 # SECTION 2: STORAGE CONFIGURATION & THREAD-SAFE SHARED STATE
@@ -90,6 +93,51 @@ shared_state = {
 # ------------------------------------------------------------------------------
 # SECTION 3: CORE INGESTION LOGIC (Shared by Desktop UI, FastAPI, and MCP)
 # ------------------------------------------------------------------------------
+DOC_FILE_RE = re.compile(r"\.(md|txt|pdf)$", re.IGNORECASE)
+MEDIA_FILE_RE = re.compile(r"\.(mp4|mov|mkv|mp3|wav)$", re.IGNORECASE)
+ARCHIVE_RE = re.compile(r"\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$", re.IGNORECASE)
+
+def media_file_category(file_path: str) -> tuple[bool, str]:
+    """Returns (is_audio_or_video, description), judged from the file's contents.
+
+    Images count as not media: Whisper can only transcribe audio and video.
+    """
+    kind = filetype.guess(file_path)
+    if kind is None:
+        return False, "text or unknown"
+
+    # kind.mime returns formats like 'image/jpeg', 'video/mp4', 'audio/mpeg'
+    if kind.mime.split("/")[0] in ("video", "audio"):
+        return True, f"Media file ({kind.mime})"
+    return False, f"Something else ({kind.mime})"
+
+
+def _expand_ingest_paths(paths: list[str], tmp_dir: str) -> list[str]:
+    """Turns files, folders and archives into a flat list of files.
+
+    Folders are walked recursively; .zip/.tar archives (including ones found inside
+    folders or other archives) are extracted into tmp_dir. Hidden files are skipped.
+    """
+    out, queue = [], [os.path.expanduser(p) for p in paths]
+    while queue:
+        p = queue.pop(0)
+        name = os.path.basename(p.rstrip(os.sep))
+        if name.startswith(".") or name == "__MACOSX":
+            continue
+        if os.path.isdir(p):
+            queue.extend(os.path.join(p, n) for n in sorted(os.listdir(p)))
+        elif ARCHIVE_RE.search(p):
+            dest = tempfile.mkdtemp(dir=tmp_dir)
+            try:
+                shutil.unpack_archive(p, dest)
+            except (shutil.ReadError, ValueError, OSError):
+                continue  # unreadable archive: skip it rather than fail the batch
+            queue.append(dest)
+        elif os.path.isfile(p):
+            out.append(p)
+    return out
+
+
 def run_ingestion_workflows(file_paths: list[str]) -> str:
     """
     Takes a list of file, folder, or .zip paths, extracts their text or spoken
@@ -106,35 +154,42 @@ def run_ingestion_workflows(file_paths: list[str]) -> str:
     # This list will hold all the text chunks we prepare to insert into txtai
     new_docs = []
 
-    # --- Step 3A: Process Documents (Markdown, TXT, PDF) & Zip Archives ---
-    # doc_workflow automatically unzips any .zip files, walks nested folders,
-    # and runs Docling's Textractor on matching files.
-    for idx, sections in enumerate(doc_workflow(file_paths)):
-        # If Textractor returns a single string instead of a list, wrap it in a list
-        if isinstance(sections, str):
-            sections = [sections]
+    with tempfile.TemporaryDirectory(prefix="membannk-ingest-") as tmp:
+        # Unpack folders and archives ourselves, then route each file to the one
+        # workflow that handles it. A workflow must never be called with nothing
+        # to do: txtai still invokes the pipeline with an empty list, and Whisper
+        # then fails with "list index out of range" (e.g. when ingesting a PDF).
+        files = _expand_ingest_paths(file_paths, tmp)
+        # Each list must hold only files its workflow's FileTask accepts; anything
+        # else (images, .json, ...) is skipped rather than passed through as text.
+        doc_files = [f for f in files if DOC_FILE_RE.search(f)]
+        media_files = [
+            f for f in files if MEDIA_FILE_RE.search(f) and media_file_category(f)[0]
+        ]
 
-        # Loop through each extracted section/paragraph and format it for txtai
-        for sec_idx, section in enumerate(sections or []):
-            new_docs.append({
-                "id": f"doc#{os.urandom(4).hex()}#{sec_idx}",  # Unique random ID
-                "source": f"document_{idx}",                    # Source label
-                "text": section,                                # The actual text content
-            })
+        # --- Step 3A: Documents (Markdown, TXT, PDF) via Docling's Textractor ---
+        for path in doc_files:
+            for sec_idx, section in enumerate(doc_workflow([path])):
+                if isinstance(section, str) and section.strip():
+                    new_docs.append({
+                        "id": f"doc#{os.urandom(4).hex()}#{sec_idx}",  # Unique random ID
+                        "source": os.path.basename(path),              # Source file name
+                        "text": section,                               # The actual text content
+                    })
 
-    # --- Step 3B: Process Media (Videos & Audio) & Zip Archives ---
-    # media_workflow unzips archives, finds video/audio files, and transcribes
-    # spoken speech into text using OpenAI's Whisper model.
-    for idx, transcript in enumerate(media_workflow(file_paths)):
-        if transcript:
-            # Break long video transcripts into 500-character chunks for better search
-            chunks = [transcript[i : i + 500] for i in range(0, len(transcript), 500)]
-            for chunk_idx, chunk in enumerate(chunks):
-                new_docs.append({
-                    "id": f"media#{os.urandom(4).hex()}#{chunk_idx}",
-                    "source": f"media_{idx}",
-                    "text": chunk,
-                })
+        # --- Step 3B: Media (Videos & Audio) transcribed with Whisper ---
+        for path in media_files:
+            for transcript in media_workflow([path]):
+                if not transcript:
+                    continue
+                # Break long transcripts into 500-character chunks for better search
+                chunks = [transcript[i : i + 500] for i in range(0, len(transcript), 500)]
+                for chunk_idx, chunk in enumerate(chunks):
+                    new_docs.append({
+                        "id": f"media#{os.urandom(4).hex()}#{chunk_idx}",
+                        "source": os.path.basename(path),
+                        "text": chunk,
+                    })
 
     # --- Step 3C: Save Extracted Chunks into the txtai Database ---
     if new_docs:
