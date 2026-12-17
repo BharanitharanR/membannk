@@ -5,7 +5,7 @@
 MemBannk is a small desktop app that runs on your Mac. It keeps:
 
 - **Conversation checkpoints.** An assistant saves a structured snapshot (topic, summary, decisions, open questions, next steps). Any other assistant can `resume` it later, by exact topic name or just by describing it ("where was I with the launch plan?").
-- **A personal knowledge base.** Drop in Markdown, text, PDFs, folders, `.zip` archives, or even video and audio (transcribed locally with Whisper). Everything is searchable by meaning.
+- **A personal knowledge base.** Drop in Markdown, text, PDFs, folders, `.zip` archives, or even video and audio (transcribed locally with Whisper). Everything is searchable by meaning. Chunks are keyed by content hash, so re-ingesting the same file never creates duplicates, and an auto-cleanup pass at startup removes any duplicate or orphan entries.
 
 Assistants reach it over the [Model Context Protocol (MCP)](https://modelcontextprotocol.io). Data stays on your machine in SQLite and a txtai vector index. The optional ngrok tunnel only lets web assistants talk to your machine; nothing is stored in the cloud.
 
@@ -82,6 +82,10 @@ Just talk normally:
 | `search_kb(query, limit=3)` | Semantic search over ingested files |
 | `ingest_paths(paths)` | Ingest files, folders or `.zip` archives from disk |
 | `kb_stats()` | Count indexed chunks |
+| `delete_topic(topic)` | Permanently delete a saved thread and its index entries |
+| `cleanup_kb()` | Remove duplicate chunks (same content hash) and orphan index entries; also runs automatically at startup |
+| `submit_context(elicitation_id, answers)` | Answer cause-gate questions (A2UI) to store derived context |
+| `cause_status()` | Show the derived cause, gate thresholds and pending elicitations |
 
 REST endpoints are also available: `POST /ingest`, `GET /search?query=`, `GET /health`.
 

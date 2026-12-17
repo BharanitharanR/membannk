@@ -19,6 +19,7 @@ What this script does:
 # SECTION 1: IMPORTS (Bringing in the libraries we need)
 # ------------------------------------------------------------------------------
 import contextlib  # Helps manage startup/shutdown lifecycle for the FastAPI server
+import hashlib     # Content hashes: deterministic chunk IDs, so duplicates never get in
 import datetime    # Timestamps for saved conversation checkpoints
 import json        # Stores list fields (decisions, questions) inside SQLite
 import os          # Helps work with macOS file paths, folders, and environment
@@ -97,6 +98,23 @@ DOC_FILE_RE = re.compile(r"\.(md|txt|pdf)$", re.IGNORECASE)
 MEDIA_FILE_RE = re.compile(r"\.(mp4|mov|mkv|mp3|wav)$", re.IGNORECASE)
 ARCHIVE_RE = re.compile(r"\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$", re.IGNORECASE)
 
+
+def _content_hash(text: str) -> str:
+    """Stable hash of normalised chunk text. Same content, same hash, always."""
+    return hashlib.sha256(" ".join((text or "").split()).encode()).hexdigest()[:16]
+
+
+def _chunk_id(kind: str, text: str) -> str:
+    """Deterministic chunk ID: re-ingesting the same content upserts, never duplicates."""
+    return f"{kind}#{_content_hash(text)}"
+
+
+def _clamp(value, low: int, high: int, default: int) -> int:
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
 def media_file_category(file_path: str) -> tuple[bool, str]:
     """Returns (is_audio_or_video, description), judged from the file's contents.
 
@@ -172,7 +190,7 @@ def run_ingestion_workflows(file_paths: list[str]) -> str:
             for sec_idx, section in enumerate(doc_workflow([path])):
                 if isinstance(section, str) and section.strip():
                     new_docs.append({
-                        "id": f"doc#{os.urandom(4).hex()}#{sec_idx}",  # Unique random ID
+                        "id": _chunk_id("doc", section),  # Content hash: duplicates upsert, never accumulate
                         "source": os.path.basename(path),              # Source file name
                         "text": section,                               # The actual text content
                     })
@@ -186,19 +204,28 @@ def run_ingestion_workflows(file_paths: list[str]) -> str:
                 chunks = [transcript[i : i + 500] for i in range(0, len(transcript), 500)]
                 for chunk_idx, chunk in enumerate(chunks):
                     new_docs.append({
-                        "id": f"media#{os.urandom(4).hex()}#{chunk_idx}",
+                        "id": _chunk_id("media", chunk),
                         "source": os.path.basename(path),
                         "text": chunk,
                     })
 
     # --- Step 3C: Save Extracted Chunks into the txtai Database ---
+    # Deduplicate within the batch by content-hash ID before upserting.
+    seen, unique_docs = set(), []
+    for doc in new_docs:
+        if doc["id"] not in seen:
+            seen.add(doc["id"])
+            unique_docs.append(doc)
+    skipped = len(new_docs) - len(unique_docs)
+    new_docs = unique_docs
     if new_docs:
         # Acquire the thread lock before writing to the database
         with kb_lock:
             emb = shared_state["embeddings"]
             emb.upsert(new_docs)     # Insert new chunks (or update if IDs match)
             emb.save(INDEX_DIR)      # Persist the updated index to your Mac's hard drive
-        return f"Ingested {len(new_docs)} chunks using txtai FileTask workflow."
+        return (f"Ingested {len(new_docs)} chunks using txtai FileTask workflow."
+                + (f" Skipped {skipped} duplicate chunk(s)." if skipped else ""))
 
     return "No supported files found in the selected path or archive."
 
@@ -214,8 +241,11 @@ CTX_PREFIX = "ctx#"
 
 
 def _ctx_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(CONTEXT_DB)
+    conn = sqlite3.connect(CONTEXT_DB, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS contexts (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -366,6 +396,7 @@ def _find_topic_key(query: str) -> tuple[str | None, list[str]]:
 
 
 def list_checkpoint_topics(limit: int = 20) -> list[dict]:
+    limit = _clamp(limit, 1, 100, 20)
     with contextlib.closing(_ctx_conn()) as conn:
         rows = conn.execute(
             """SELECT c.topic, c.topic_key, c.source, c.created_at, t.n
@@ -374,6 +405,72 @@ def list_checkpoint_topics(limit: int = 20) -> list[dict]:
                      FROM contexts GROUP BY topic_key) t ON c.id = t.last_id
                ORDER BY c.id DESC LIMIT ?""", (limit,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def delete_topic(topic: str) -> int:
+    """Deletes every checkpoint for a topic and its ctx# index entries. Returns count."""
+    key = _topic_key(topic or "")
+    if not key:
+        return 0
+    with contextlib.closing(_ctx_conn()) as conn, conn:
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM contexts WHERE topic_key = ?", (key,)).fetchall()]
+        conn.execute("DELETE FROM contexts WHERE topic_key = ?", (key,))
+    if ids:
+        with kb_lock:
+            emb = shared_state["embeddings"]
+            if emb is not None and hasattr(emb, "delete"):
+                try:
+                    emb.delete([f"{CTX_PREFIX}{i}" for i in ids])
+                    emb.save(INDEX_DIR)
+                except Exception:
+                    pass  # SQLite is the source of truth; index backfill reconciles
+    return len(ids)
+
+
+def cleanup_kb(emb=None) -> dict:
+    """Auto-cleanup: drop duplicate chunks (same content hash) and orphan ctx# entries.
+
+    Keeps the first copy of each unique text. Orphans are ctx# index entries whose
+    checkpoint row no longer exists in SQLite. Returns counts; never raises on
+    index-API differences, it reports what it could not do instead.
+    """
+    emb = emb if emb is not None else shared_state["embeddings"]
+    result = {"duplicates_removed": 0, "orphans_removed": 0, "kept": 0, "note": ""}
+    if emb is None or not emb.count():
+        result["note"] = "Knowledge Base is empty or models are still loading."
+        return result
+    with contextlib.closing(_ctx_conn()) as conn:
+        live_ctx = {f"{CTX_PREFIX}{r[0]}" for r in conn.execute("SELECT id FROM contexts")}
+    try:
+        rows = emb.search("select id, text from txtai", emb.count())
+    except Exception as e:
+        result["note"] = f"Cleanup could not scan the index: {e}"
+        return result
+    seen_hashes, drop = set(), []
+    for row in rows:
+        rid, text = str(row.get("id", "")), row.get("text") or ""
+        if rid.startswith(CTX_PREFIX):
+            if rid not in live_ctx:
+                drop.append(rid)
+                result["orphans_removed"] += 1
+            continue
+        h = _content_hash(text)
+        if h in seen_hashes:
+            drop.append(rid)
+            result["duplicates_removed"] += 1
+        else:
+            seen_hashes.add(h)
+    result["kept"] = len(rows) - len(drop)
+    if drop:
+        if hasattr(emb, "delete"):
+            emb.delete(drop)
+            emb.save(INDEX_DIR)
+        else:
+            result["note"] = "Index does not support delete; nothing was removed."
+            result["duplicates_removed"] = result["orphans_removed"] = 0
+            result["kept"] = len(rows)
+    return result
 
 
 def resume_context(query: str, history: int = 3, include_kb: bool = True) -> str:
@@ -392,7 +489,7 @@ def resume_context(query: str, history: int = 3, include_kb: bool = True) -> str
 
     with contextlib.closing(_ctx_conn()) as conn:
         rows = conn.execute("SELECT * FROM contexts WHERE topic_key = ? ORDER BY id DESC LIMIT ?",
-                            (key, max(1, history))).fetchall()
+                            (key, _clamp(history, 1, 20, 3))).fetchall()
         total = conn.execute("SELECT COUNT(*) FROM contexts WHERE topic_key = ?",
                              (key,)).fetchone()[0]
 
@@ -422,6 +519,217 @@ def resume_context(query: str, history: int = 3, include_kb: bool = True) -> str
     return "\n".join(out)
 
 
+
+# ------------------------------------------------------------------------------
+# SECTION 3C: CAUSE GATE (semantic cause + A2UI elicitation, no LLM required)
+# ------------------------------------------------------------------------------
+# MemBannk serves one cause, derived from semantic search over what is already
+# stored. Incoming context is scored against that cause; ambiguous or
+# incomplete submissions trigger structured questions (A2UI payload + JSON
+# schema twin) instead of being stored raw. Only derived structure is kept.
+import secrets as _secrets
+import time as _time
+
+CAUSE_GATE = os.environ.get("MEMBANNK_CAUSE_GATE", "on").lower() != "off"
+CAUSE_ACCEPT_SCORE = float(os.environ.get("MEMBANNK_CAUSE_ACCEPT", "0.45"))
+CAUSE_ELICIT_SCORE = float(os.environ.get("MEMBANNK_CAUSE_ELICIT", "0.25"))
+ELICIT_TTL_SECONDS = 3600
+
+_SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[baprs]-[A-Za-z0-9-]{10,})"
+)
+
+
+def _quarantine_conn() -> sqlite3.Connection:
+    conn = _ctx_conn()
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS quarantine (
+               elicitation_id TEXT PRIMARY KEY,
+               topic TEXT NOT NULL,
+               payload TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending',
+               created_at REAL NOT NULL
+           )"""
+    )
+    return conn
+
+
+def cause_score(text: str) -> tuple[float | None, list[str]]:
+    """Relevance of text to the derived cause: best semantic match score.
+
+    Returns (None, []) on cold start (empty index): the first checkpoints
+    define the cause, so they are admitted as seeds.
+    """
+    with kb_lock:
+        emb = shared_state["embeddings"]
+        if emb is None or not emb.count():
+            return None, []
+        hits = emb.search(text, limit=5)
+    if not hits:
+        return 0.0, []
+    topics = []
+    with contextlib.closing(_ctx_conn()) as conn:
+        for hit in hits:
+            hid = str(hit.get("id", ""))
+            if hid.startswith(CTX_PREFIX):
+                row = conn.execute("SELECT topic FROM contexts WHERE id = ?",
+                                   (int(hid[len(CTX_PREFIX):]),)).fetchone()
+                if row and row[0] not in topics:
+                    topics.append(row[0])
+    return float(hits[0].get("score", 0.0)), topics[:3]
+
+
+def _missing_fields(topic, summary, decisions, open_questions, next_steps) -> list[str]:
+    missing = []
+    if not (topic or "").strip():
+        missing.append("topic")
+    if len((summary or "").strip()) < 40:
+        missing.append("summary")
+    if not _clean_list(decisions):
+        missing.append("decisions")
+    if not _clean_list(open_questions) and not _clean_list(next_steps):
+        missing.append("next_steps")
+    return missing
+
+
+_QUESTIONS = {
+    "topic": "Which topic/thread does this context belong to?",
+    "summary": "Summarise where things stand in 2-4 sentences a cold assistant could continue from.",
+    "decisions": "What decisions were made? One per line, or 'none'.",
+    "open_questions": "What is still unresolved?",
+    "next_steps": "What are the concrete next steps?",
+    "relevance": "How does this relate to the existing cause/topics in this MemBannk?",
+}
+
+
+def _a2ui_elicitation(elicitation_id: str, fields: list[str], nearest: list[str]) -> dict:
+    """A2UI payload + JSON-schema twin: capable clients render the form,
+    other agents answer the same questions as structured data."""
+    components = [{"type": "text", "value":
+                   "MemBannk needs structured context before storing this. "
+                   + (f"Nearest existing topics: {', '.join(nearest)}. " if nearest else "")
+                   + "Answer the questions; only the derived structure will be kept."}]
+    for f in fields:
+        components.append({"type": "textField", "name": f, "label": _QUESTIONS[f],
+                           "multiline": f != "topic", "required": True})
+    components.append({"type": "button", "label": "Save context",
+                       "action": {"tool": "submit_context",
+                                  "elicitation_id": elicitation_id}})
+    return {
+        "status": "elicitation_required",
+        "elicitation_id": elicitation_id,
+        "a2ui": {"version": "0.8", "surface": "membannk-cause-gate",
+                 "components": components},
+        "questions": [{"field": f, "question": _QUESTIONS[f]} for f in fields],
+        "answer_schema": {"type": "object",
+                          "properties": {f: {"type": "string"} for f in fields},
+                          "required": fields},
+        "nearest_topics": nearest,
+        "expires_in_seconds": ELICIT_TTL_SECONDS,
+    }
+
+
+def gate_save(topic, summary, decisions, open_questions, next_steps, source):
+    """Returns (decision, payload). decision: accept | elicit | reject."""
+    if not CAUSE_GATE:
+        return "accept", {}
+    blob = " ".join([topic or "", summary or ""] + _clean_list(decisions)
+                    + _clean_list(open_questions) + _clean_list(next_steps))
+    if _SECRET_RE.search(blob):
+        return "reject", {"status": "rejected",
+                          "reason": "Content appears to contain a secret/credential. "
+                                    "Secrets are never stored in MemBannk."}
+    score, nearest = cause_score(f"{topic}. {summary}")
+    missing = _missing_fields(topic, summary, decisions, open_questions, next_steps)
+    if score is not None and score < CAUSE_ELICIT_SCORE and not missing:
+        return "reject", {"status": "rejected", "score": round(score, 3),
+                          "reason": "Off-cause: this does not match the semantic "
+                                    "cause derived from existing MemBannk content.",
+                          "nearest_topics": nearest}
+    if missing or (score is not None and score < CAUSE_ACCEPT_SCORE):
+        fields = list(missing)
+        if score is not None and score < CAUSE_ACCEPT_SCORE and "relevance" not in fields:
+            fields.append("relevance")
+        if not fields:
+            fields = ["summary"]
+        eid = _secrets.token_hex(8)
+        payload = _a2ui_elicitation(eid, fields, nearest)
+        payload["score"] = None if score is None else round(score, 3)
+        with contextlib.closing(_quarantine_conn()) as conn, conn:
+            conn.execute(
+                "INSERT INTO quarantine (elicitation_id, topic, payload, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (eid, topic or "", json.dumps({
+                    "topic": topic, "summary": summary, "decisions": decisions,
+                    "open_questions": open_questions, "next_steps": next_steps,
+                    "source": source, "fields": fields}), _time.time()))
+        return "elicit", payload
+    return "accept", {"score": None if score is None else round(score, 3)}
+
+
+def submit_elicited(elicitation_id: str, answers: dict) -> dict:
+    """Derives a structured checkpoint from elicitation answers and stores it."""
+    with contextlib.closing(_quarantine_conn()) as conn, conn:
+        row = conn.execute(
+            "SELECT payload, status, created_at FROM quarantine WHERE elicitation_id = ?",
+            (elicitation_id,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown elicitation_id.")
+        if row[1] != "pending":
+            raise ValueError("This elicitation was already answered.")
+        if _time.time() - row[2] > ELICIT_TTL_SECONDS:
+            conn.execute("UPDATE quarantine SET status='expired' WHERE elicitation_id=?",
+                         (elicitation_id,))
+            raise ValueError("This elicitation expired; call save_context again.")
+        conn.execute("UPDATE quarantine SET status='answered' WHERE elicitation_id=?",
+                     (elicitation_id,))
+    orig = json.loads(row[0])
+    answers = answers or {}
+    def pick(field, fallback):
+        val = str(answers.get(field, "")).strip()
+        return val if val and val.lower() != "none" else fallback
+    topic = pick("topic", orig.get("topic") or "")
+    summary = pick("summary", orig.get("summary") or "")
+    relevance = str(answers.get("relevance", "")).strip()
+    if relevance:
+        summary = f"{summary} Relevance to cause: {relevance}".strip()
+    def as_list(field, fallback):
+        val = answers.get(field)
+        if isinstance(val, list):
+            return _clean_list(val)
+        if isinstance(val, str) and val.strip() and val.strip().lower() != "none":
+            return [ln.strip("- ").strip() for ln in val.splitlines() if ln.strip()]
+        return fallback
+    return save_checkpoint(
+        topic, summary,
+        as_list("decisions", orig.get("decisions")),
+        as_list("open_questions", orig.get("open_questions")),
+        as_list("next_steps", orig.get("next_steps")),
+        orig.get("source") or "unknown")
+
+
+def cause_status() -> dict:
+    topics = list_checkpoint_topics(5)
+    with kb_lock:
+        emb = shared_state["embeddings"]
+        chunks = emb.count() if emb else 0
+    with contextlib.closing(_quarantine_conn()) as conn:
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM quarantine WHERE status='pending'").fetchone()[0]
+    return {
+        "gate": "on" if CAUSE_GATE else "off",
+        "accept_score": CAUSE_ACCEPT_SCORE,
+        "elicit_score": CAUSE_ELICIT_SCORE,
+        "indexed_chunks": chunks,
+        "top_topics": [t["topic"] for t in topics],
+        "pending_elicitations": pending,
+        "purpose_hint": ("Derived from existing content; nearest topics above "
+                         "approximate the cause." if topics else
+                         "Cold start: first checkpoints will define the cause."),
+    }
+
+
 # ------------------------------------------------------------------------------
 # SECTION 4: FASTAPI & MCP (MODEL CONTEXT PROTOCOL) SERVER SETUP
 # ------------------------------------------------------------------------------
@@ -442,12 +750,24 @@ mcp = MCPServer(
 
 @mcp.tool()
 def search_kb(query: str, limit: int = 3) -> str:
-    """MCP Tool: Search the local macOS Knowledge Base by meaning (semantic search)."""
+    """MCP Tool: Search the local macOS Knowledge Base by meaning (semantic search).
+
+    Checkpoint chunks (ctx#) are excluded so results do not duplicate resume.
+    """
+    limit = _clamp(limit, 1, 20, 3)
     with kb_lock:
         emb = shared_state["embeddings"]
         if not emb or not emb.count():
             return "Knowledge Base is currently empty."
-        results = emb.search(query, limit=limit)
+        try:
+            results = emb.search(
+                "select id, text, score, source from txtai "
+                "where similar(:q) and id not like 'ctx#%'",
+                limit, parameters={"q": query},
+            )
+        except Exception:
+            results = [r for r in emb.search(query, limit=limit * 2)
+                       if not str(r.get("id", "")).startswith(CTX_PREFIX)][:limit]
 
     if not results:
         return "No matching results found."
@@ -507,6 +827,10 @@ def save_context(
         next_steps: Concrete next actions, one per item.
         source: Which assistant is saving: "claude", "chatgpt", "gemini", "grok", ...
     """
+    decision, payload = gate_save(topic, summary, decisions, open_questions,
+                                  next_steps, source)
+    if decision != "accept":
+        return json.dumps(payload)
     try:
         r = save_checkpoint(topic, summary, decisions, open_questions, next_steps, source)
     except ValueError as e:
@@ -541,6 +865,57 @@ def list_topics(limit: int = 20) -> str:
         return "No conversation checkpoints saved yet."
     return "\n".join(f"- {t['topic']}: {t['n']} checkpoint(s), last saved {t['created_at']} "
                      f"from {t['source']}" for t in topics)
+
+
+@mcp.tool(name="delete_topic")
+def delete_topic_tool(topic: str) -> str:
+    """Delete all saved checkpoints for a topic, including their index entries.
+
+    Use when the user asks to forget or remove a saved thread. This is permanent.
+    """
+    n = delete_topic(topic)
+    return (f"Deleted {n} checkpoint(s) for '{topic}'." if n
+            else f"No saved checkpoints found for '{topic}'.")
+
+
+@mcp.tool(name="cleanup_kb")
+def cleanup_kb_tool() -> str:
+    """Auto-clean the Knowledge Base: remove duplicate chunks and orphan entries.
+
+    Duplicates are chunks with identical content hash; orphans are checkpoint
+    index entries whose checkpoint was deleted. Safe to run anytime; it also
+    runs automatically at startup.
+    """
+    with kb_lock:
+        r = cleanup_kb()
+    msg = (f"Cleanup done: removed {r['duplicates_removed']} duplicate chunk(s) and "
+           f"{r['orphans_removed']} orphan entr(ies); {r['kept']} chunk(s) kept.")
+    return msg + (f" {r['note']}" if r["note"] else "")
+
+
+@mcp.tool()
+def submit_context(elicitation_id: str, answers: dict) -> str:
+    """Answer a MemBannk elicitation (A2UI questions) to store derived context.
+
+    Call with the elicitation_id from a save_context elicitation_required
+    response and answers keyed by the question fields.
+    """
+    try:
+        r = submit_elicited(elicitation_id, answers)
+    except ValueError as e:
+        return f"Error: {e}"
+    return (f"Saved checkpoint #{r['id']} for '{r['topic']}' from elicited context "
+            f"({r['checkpoints_for_topic']} checkpoint(s) on this topic).")
+
+
+@mcp.tool(name="cause_status")
+def cause_status_tool() -> str:
+    """Show the derived cause: gate thresholds, top topics, pending elicitations.
+
+    Call before saving to self-filter: content far from these topics will be
+    elicited or rejected instead of stored.
+    """
+    return json.dumps(cause_status())
 
 
 # Build the HTTP sub-application for MCP. Doing this first initializes
@@ -679,6 +1054,10 @@ class ModelLoader(QThread):
             embeddings.load(INDEX_DIR)  # Reload existing Knowledge Base from disk if present
         with kb_lock:  # Index any conversation checkpoints saved before models were ready
             backfill_checkpoint_index(embeddings)
+            try:  # Auto-cleanup: duplicates and orphans never accumulate
+                cleanup_kb(embeddings)
+            except Exception:
+                pass  # Cleanup must never block startup
 
         # Initialize Docling parser (for documents) and Whisper (for video/audio)
         textractor = Textractor(sections=True, backend="docling")
