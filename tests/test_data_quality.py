@@ -73,3 +73,49 @@ def test_cause_status_shape():
     st = app.cause_status()
     assert st["gate"] in ("on", "off")
     assert "top_topics" in st and "pending_elicitations" in st
+
+class _FakeEmb:
+    def __init__(self, path=None, content=None):
+        self.rows = []
+    def count(self):
+        return len(self.rows)
+    def search(self, q, limit):
+        return list(self.rows)
+    def save(self, path):
+        pass
+    def upsert(self, docs):
+        for d in docs:
+            self.rows = [r for r in self.rows if r["id"] != d["id"]] + [d]
+    def delete(self, ids):
+        self.rows = [r for r in self.rows if r["id"] not in ids]
+
+def test_nuke_requires_exact_phrase():
+    import pytest
+    with pytest.raises(ValueError):
+        app.nuke_all("yes please")
+
+def test_nuke_wipes_everything_with_backup(monkeypatch):
+    app.save_checkpoint("Nuke Topic", "A checkpoint that will be nuked in the test run.",
+                        ["d"], [], ["n"], "test")
+    fake = _FakeEmb(); fake.rows = [{"id": "doc#x", "text": "hello"}]
+    app.shared_state["embeddings"] = fake
+    monkeypatch.setattr(app, "_new_embeddings", lambda: _FakeEmb())
+    r = app.nuke_all("NUKE MEMBANNK")
+    assert r["checkpoints_deleted"] >= 1
+    assert r["backup_path"] and app.os.path.exists(r["backup_path"])
+    assert app.list_checkpoint_topics(5) == []
+    assert app.shared_state["embeddings"].count() == 0
+
+
+def test_heal_reindexes_orphaned_checkpoint():
+    app.save_checkpoint("Heal Topic", "A checkpoint orphaned from the index by drift.",
+                        ["d"], [], ["n"], "test")
+    fake = _FakeEmb()
+    fake.rows = [{"id": "ctx#999999", "text": "orphan entry"}]
+    app.shared_state["embeddings"] = fake
+    r = app.heal_kb()
+    assert r["checkpoints_reindexed"] >= 1
+    assert r["orphans_removed"] == 1
+    assert any(row["id"].startswith("ctx#") and "Heal Topic" in row["text"]
+               for row in fake.rows)
+    app.delete_topic("Heal Topic")
