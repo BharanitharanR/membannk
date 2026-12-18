@@ -80,7 +80,7 @@ MCP_URL = f"http://{HOST}:{PORT}{BASE_PATH}/mcp"
 
 # Because both the Desktop UI and the FastAPI/MCP web server access the same txtai
 # database at the same time, we use a 'Lock' so two operations never collide.
-kb_lock = threading.Lock()
+kb_lock = threading.RLock()  # re-entrant: heal/cleanup nest under startup lock
 
 # A dictionary holding our loaded AI models and workflows so every part of the
 # program (UI threads, FastAPI routes, MCP tools) can share them in memory.
@@ -730,6 +730,146 @@ def cause_status() -> dict:
     }
 
 
+
+# ------------------------------------------------------------------------------
+# NUKE: wipe all MemBannk memory (checkpoints, quarantine, KB index)
+# ------------------------------------------------------------------------------
+NUKE_CONFIRM_PHRASE = "NUKE MEMBANNK"
+
+
+def _new_embeddings():
+    from txtai import Embeddings
+    return Embeddings(path="sentence-transformers/all-MiniLM-L6-v2", content=True)
+
+
+def nuke_all(confirm: str, backup: bool = True) -> dict:
+    """Permanently wipe every checkpoint, quarantine entry and KB chunk.
+
+    Guarded by an exact confirmation phrase. By default a JSON backup of
+    checkpoints + quarantine + scanned chunk texts is written under
+    <data dir>/backups/ first. The index directory is removed and a fresh
+    empty index created, so vector-only chunks (no stored text) go too.
+    """
+    if confirm != NUKE_CONFIRM_PHRASE:
+        raise ValueError(
+            f'Nuke refused. Pass confirm="{NUKE_CONFIRM_PHRASE}" exactly to wipe '
+            "ALL MemBannk memory. This cannot be undone (a backup is written "
+            "first unless backup=False).")
+    import shutil
+    from datetime import datetime, timezone
+
+    with contextlib.closing(_quarantine_conn()) as conn:
+        contexts = [dict(zip(("id", "topic", "topic_key", "source", "summary",
+                               "decisions", "open_questions", "next_steps",
+                               "created_at"), row))
+                    for row in conn.execute(
+                        "SELECT id, topic, topic_key, source, summary, decisions, "
+                        "open_questions, next_steps, created_at FROM contexts")]
+        quarantine = [dict(zip(("elicitation_id", "topic", "payload", "status",
+                                 "created_at"), row))
+                      for row in conn.execute(
+                          "SELECT elicitation_id, topic, payload, status, created_at "
+                          "FROM quarantine")]
+    with kb_lock:
+        emb = shared_state["embeddings"]
+        chunks_before = emb.count() if emb else 0
+        scanned = []
+        if emb and chunks_before:
+            try:
+                scanned = emb.search("select id, text from txtai", chunks_before)
+            except Exception:
+                scanned = []
+
+        backup_path = None
+        if backup:
+            backup_dir = os.path.join(APP_DATA_DIR, "backups")
+            os.makedirs(backup_dir, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_path = os.path.join(backup_dir, f"nuke-{stamp}.json")
+            with open(backup_path, "w", encoding="utf-8") as f:
+                json.dump({"nuked_at": stamp, "chunks_before": chunks_before,
+                           "contexts": contexts, "quarantine": quarantine,
+                           "scanned_chunks": scanned}, f, ensure_ascii=False)
+
+        with contextlib.closing(_quarantine_conn()) as conn, conn:
+            conn.execute("DELETE FROM contexts")
+            conn.execute("DELETE FROM quarantine")
+
+        if os.path.isdir(INDEX_DIR):
+            shutil.rmtree(INDEX_DIR)
+        fresh = _new_embeddings()
+        os.makedirs(INDEX_DIR, exist_ok=True)
+        fresh.save(INDEX_DIR)
+        shared_state["embeddings"] = fresh
+
+    return {"checkpoints_deleted": len(contexts),
+            "quarantine_deleted": len(quarantine),
+            "chunks_before": chunks_before,
+            "backup_path": backup_path}
+
+
+
+# ------------------------------------------------------------------------------
+# SELF-HEAL: data fixer that pulls orphaned data back into MemBannk
+# ------------------------------------------------------------------------------
+def heal_kb(emb=None) -> dict:
+    """Repair drift between SQLite (source of truth) and the txtai index.
+
+    - Checkpoints missing from the index are re-indexed (orphaned data
+      recovered back into semantic search).
+    - Orphan ctx# index entries (checkpoint deleted) are removed.
+    - Duplicate chunks (same content hash) are removed via cleanup.
+    - topic_key values that no longer match their topic are recomputed.
+    - Expired pending elicitations are marked expired.
+    - Vector-only chunks (counted by the index, no stored text row) cannot
+      have their text recovered; they are reported, not silently dropped.
+    Safe to run anytime; also runs at startup.
+    """
+    report = {"checkpoints_reindexed": 0, "orphans_removed": 0,
+              "duplicates_removed": 0, "topic_keys_fixed": 0,
+              "elicitations_expired": 0, "vector_only_chunks": 0, "note": ""}
+    with kb_lock:
+        emb = emb if emb is not None else shared_state["embeddings"]
+        if emb is None:
+            report["note"] = "Models still loading; heal will run at startup."
+            return report
+        total = emb.count()
+        try:
+            scanned = emb.search("select id, text from txtai", total) if total else []
+        except Exception as e:
+            scanned = []
+            report["note"] = f"Index scan failed: {e}"
+        scanned_ids = {str(r.get("id", "")) for r in scanned}
+        report["vector_only_chunks"] = max(0, total - len(scanned))
+
+        with contextlib.closing(_quarantine_conn()) as conn, conn:
+            rows = conn.execute("SELECT * FROM contexts").fetchall()
+            missing = [r for r in rows if f"{CTX_PREFIX}{r['id']}" not in scanned_ids]
+            for r in rows:
+                correct = _topic_key(r["topic"])
+                if r["topic_key"] != correct:
+                    conn.execute("UPDATE contexts SET topic_key = ? WHERE id = ?",
+                                 (correct, r["id"]))
+                    report["topic_keys_fixed"] += 1
+            cur = conn.execute(
+                "UPDATE quarantine SET status = 'expired' "
+                "WHERE status = 'pending' AND created_at < ?",
+                (_time.time() - ELICIT_TTL_SECONDS,))
+            report["elicitations_expired"] = cur.rowcount
+
+        if missing:
+            emb.upsert([_index_doc(r) for r in missing])
+            emb.save(INDEX_DIR)
+            report["checkpoints_reindexed"] = len(missing)
+
+    cleaned = cleanup_kb(emb)
+    report["orphans_removed"] = cleaned["orphans_removed"]
+    report["duplicates_removed"] = cleaned["duplicates_removed"]
+    if cleaned.get("note") and not report["note"]:
+        report["note"] = cleaned["note"]
+    return report
+
+
 # ------------------------------------------------------------------------------
 # SECTION 4: FASTAPI & MCP (MODEL CONTEXT PROTOCOL) SERVER SETUP
 # ------------------------------------------------------------------------------
@@ -918,6 +1058,40 @@ def cause_status_tool() -> str:
     return json.dumps(cause_status())
 
 
+@mcp.tool(name="nuke_kb")
+def nuke_kb_tool(confirm: str, backup: bool = True) -> str:
+    """PERMANENTLY wipe ALL MemBannk memory: checkpoints, quarantine, KB index.
+
+    Only call when the user explicitly asks to nuke/wipe/reset everything.
+    Requires confirm="NUKE MEMBANNK" exactly. Writes a JSON backup under the
+    data dir first unless backup=False.
+    """
+    try:
+        r = nuke_all(confirm, backup)
+    except ValueError as e:
+        return f"Error: {e}"
+    return (f"Nuked: {r['checkpoints_deleted']} checkpoint(s), "
+            f"{r['quarantine_deleted']} quarantine entr(ies), index reset "
+            f"({r['chunks_before']} chunk(s) before)."
+            + (f" Backup: {r['backup_path']}" if r["backup_path"] else " No backup written."))
+
+
+@mcp.tool(name="heal_kb")
+def heal_kb_tool() -> str:
+    """Self-heal MemBannk: re-index orphaned checkpoints, drop orphan/duplicate
+    index entries, fix topic keys, expire stale elicitations, report
+    vector-only chunks. Safe to run anytime; also runs at startup.
+    """
+    r = heal_kb()
+    return (f"Healed: {r['checkpoints_reindexed']} checkpoint(s) re-indexed, "
+            f"{r['orphans_removed']} orphan(s) removed, "
+            f"{r['duplicates_removed']} duplicate(s) removed, "
+            f"{r['topic_keys_fixed']} topic key(s) fixed, "
+            f"{r['elicitations_expired']} elicitation(s) expired, "
+            f"{r['vector_only_chunks']} vector-only chunk(s) (text not recoverable)."
+            + (f" Note: {r['note']}" if r["note"] else ""))
+
+
 # Build the HTTP sub-application for MCP. Doing this first initializes
 # `mcp.session_manager`, which we start inside FastAPI's lifespan below.
 # streamable_http_path="/" so the endpoint is /mcp (mounted below), not /mcp/mcp.
@@ -1054,10 +1228,10 @@ class ModelLoader(QThread):
             embeddings.load(INDEX_DIR)  # Reload existing Knowledge Base from disk if present
         with kb_lock:  # Index any conversation checkpoints saved before models were ready
             backfill_checkpoint_index(embeddings)
-            try:  # Auto-cleanup: duplicates and orphans never accumulate
-                cleanup_kb(embeddings)
+            try:  # Self-heal: re-index orphans, drop duplicates/orphans
+                heal_kb(embeddings)
             except Exception:
-                pass  # Cleanup must never block startup
+                pass  # Healing must never block startup
 
         # Initialize Docling parser (for documents) and Whisper (for video/audio)
         textractor = Textractor(sections=True, backend="docling")

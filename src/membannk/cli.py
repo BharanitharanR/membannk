@@ -58,9 +58,32 @@ def main(argv=None) -> None:
     p.add_argument("--show-url", action="store_true", help="print the MCP URL(s) and exit")
     p.add_argument("--new-secret", action="store_true",
                    help="generate a new secret URL path and exit")
+    p.add_argument("--nuke", metavar="CONFIRM",
+                   help='wipe ALL MemBannk memory; pass --nuke "NUKE MEMBANNK" '
+                        "(server must be stopped; backup written first)")
     p.add_argument("--version", action="version", version=f"membannk {__version__}")
     args = p.parse_args(argv)
 
+    if args.nuke is not None:
+        if args.nuke != "NUKE MEMBANNK":
+            sys.exit('Nuke refused. Run: membannk --nuke "NUKE MEMBANNK"')
+        # File-level wipe for when the server is stopped. Backs up the data
+        # dir contents (minus the index vectors) as JSON first via app logic
+        # is not possible headless, so archive the whole data dir as a zip.
+        import shutil, time
+        from .app import APP_DATA_DIR
+        if os.path.isdir(APP_DATA_DIR):
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            backup = shutil.make_archive(
+                os.path.join(os.path.dirname(APP_DATA_DIR.rstrip("/")),
+                             f"membannk-nuke-backup-{stamp}"),
+                "zip", root_dir=os.path.dirname(APP_DATA_DIR.rstrip("/")),
+                base_dir=os.path.basename(APP_DATA_DIR.rstrip("/")))
+            shutil.rmtree(APP_DATA_DIR)
+            print(f"Nuked {APP_DATA_DIR}. Backup zip: {backup}")
+        else:
+            print(f"Nothing to nuke: {APP_DATA_DIR} does not exist.")
+        return
     if args.set_ngrok_token:
         _write_private(NGROK_TOKEN_FILE, args.set_ngrok_token)
         print(f"Saved ngrok authtoken to {NGROK_TOKEN_FILE}")

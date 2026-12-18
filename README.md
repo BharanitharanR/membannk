@@ -86,6 +86,8 @@ Just talk normally:
 | `cleanup_kb()` | Remove duplicate chunks (same content hash) and orphan index entries; also runs automatically at startup |
 | `submit_context(elicitation_id, answers)` | Answer cause-gate questions (A2UI) to store derived context |
 | `cause_status()` | Show the derived cause, gate thresholds and pending elicitations |
+| `heal_kb()` | Self-heal: re-index orphaned checkpoints, drop orphan/duplicate entries, fix topic keys, expire stale elicitations (also runs at startup) |
+| `nuke_kb(confirm, backup=True)` | Wipe ALL memory; requires confirm="NUKE MEMBANNK", writes a JSON backup first. CLI: `membannk --nuke "NUKE MEMBANNK"` |
 
 REST endpoints are also available: `POST /ingest`, `GET /search?query=`, `GET /health`.
 
